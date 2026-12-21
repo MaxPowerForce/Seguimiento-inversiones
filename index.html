@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#131722">
+  <title>Cartera · seguimiento de inversiones</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 3 8-9" fill="none" stroke="#2962ff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Cartera</span></div>
+    <div class="grow"></div>
+    <div class="seg" id="curSeg" role="group" aria-label="Divisa">
+      <button data-cur="EUR">EUR €</button>
+      <button data-cur="USD">USD $</button>
+    </div>
+    <button class="btn" id="btnAdd">Añadir activo</button>
+  </header>
+
+  <main>
+    <section class="chartpane">
+      <div class="head">
+        <div class="title">
+          <h1 id="aName">Cargando…</h1>
+          <span id="aSub" class="muted"></span>
+        </div>
+        <div class="price">
+          <b id="aPrice">–</b>
+          <span id="aChg" class="muted"></span>
+        </div>
+      </div>
+      <div class="bar">
+        <div class="seg" id="tfSeg" role="group" aria-label="Temporalidad">
+          <button data-tf="1D">1D</button><button data-tf="1S">1S</button><button data-tf="1M">1M</button>
+          <button data-tf="6M">6M</button><button data-tf="1A">1A</button><button data-tf="TODO">TODO</button>
+        </div>
+        <div class="seg" id="typeSeg" role="group" aria-label="Tipo de gráfico">
+          <button data-type="area">Área</button><button data-type="candles">Velas</button>
+        </div>
+      </div>
+      <div class="chartbox">
+        <div id="chart"></div>
+        <div id="legend" class="legend"></div>
+        <div id="status" class="status" role="status"></div>
+      </div>
+    </section>
+
+    <aside class="watch" aria-label="Watchlist">
+      <h2>Watchlist</h2>
+      <ul id="wl"></ul>
+    </aside>
+  </main>
+
+  <dialog id="dlg">
+    <form method="dialog" class="dlghead">
+      <input id="q" type="search" placeholder="Buscar por nombre, ticker o ISIN" autocomplete="off">
+      <button class="btn ghost" value="close">Cerrar</button>
+    </form>
+    <div class="chips" id="chips">
+      <button data-cat="all">Todos</button>
+      <button data-cat="crypto">Criptomonedas</button>
+      <button data-cat="fund">Fondos MyInvestor</button>
+      <button data-cat="mkt">Índices, materias primas y divisas</button>
+    </div>
+    <ul id="catalog"></ul>
+  </dialog>
+
+  <script src="vendor/lightweight-charts.standalone.production.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
