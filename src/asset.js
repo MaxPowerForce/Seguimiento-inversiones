@@ -2,7 +2,7 @@
 //   ?type=yahoo&symbol=GC%3DF&range=1y&interval=1d
 //   ?type=fund&isin=IE000ZYRH0Q7[&last=10]
 // Misma origen que la web, así que no hay problemas de CORS.
-// Cadena de fuentes para fondos: Yahoo Finance (búsqueda por ISIN) -> Financial Times (scraping ligero).
+// Cripto: Kraken (kticker / kohlc). Cadena de fuentes para fondos: Yahoo Finance (búsqueda por ISIN) -> Financial Times (scraping ligero).
 
 const UA = {
   "User-Agent":
@@ -114,6 +114,70 @@ async function ftFund(isin, cur = "EUR") {
   return { bars, meta: { symbol: `${isin}:${cur}`, currency: cur }, source: "ft" };
 }
 
+/* ---------------- Kraken (cripto) ---------------- */
+const KRAKEN = "https://api.kraken.com/0/public";
+async function kraken(path, params, ttl) {
+  const j = await (await up(`${KRAKEN}/${path}?${new URLSearchParams(params)}`, ttl)).json();
+  if (j.error && j.error.length) throw new Error(`Kraken: ${j.error.join(", ")}`);
+  return j.result;
+}
+const pairParts = (pair) => pair.match(/^(.+?)(USD|EUR|XBT)$/)?.slice(1);
+// Kraken responde con claves como "XXBTZUSD" para XBTUSD: buscamos la que corresponde al par pedido
+const matchKey = (res, pair) => {
+  if (res[pair]) return pair;
+  const [b, q] = pairParts(pair) || [];
+  return Object.keys(res).find((k) => k !== "last" && b && k.includes(b) && k.endsWith(q));
+};
+const toQuote = (t) => ({ p: +t.c[0], open: +t.o }); // open = apertura del día UTC (igual que TradingView en cripto)
+
+export async function krakenTicker(pairs) {
+  const out = {};
+  const pick = (res, ps) => ps.forEach((x) => { const k = matchKey(res, x); if (k) out[x] = toQuote(res[k]); });
+  try {
+    pick(await kraken("Ticker", { pair: pairs.join(",") }, 60), pairs);
+  } catch {
+    // un par desconocido hace fallar todo el lote: se piden uno a uno
+    await Promise.all(pairs.map((x) => kraken("Ticker", { pair: x }, 60).then((r) => pick(r, [x])).catch(() => {})));
+  }
+  // cruces contra BTC que Kraken no ofrezca directo: BASE/USD ÷ BTC/USD
+  for (const x of pairs) {
+    const [b, q] = pairParts(x) || [];
+    if (out[x] || q !== "XBT" || b === "XBT") continue;
+    try {
+      const r = await kraken("Ticker", { pair: `${b}USD,XBTUSD` }, 60);
+      const n = r[matchKey(r, `${b}USD`)], d = r[matchKey(r, "XBTUSD")];
+      out[x] = { p: +n.c[0] / +d.c[0], open: +n.o / +d.o, synthetic: true };
+    } catch { /* sin datos */ }
+  }
+  return out;
+}
+
+export async function krakenOhlc(pair, interval, since, ttl) {
+  const get = async (x) => {
+    const r = await kraken("OHLC", since ? { pair: x, interval, since } : { pair: x, interval }, ttl);
+    const k = matchKey(r, x);
+    if (!k) throw new Error("Kraken: sin datos para " + x);
+    return r[k].map((a) => ({ t: +a[0], o: +a[1], h: +a[2], l: +a[3], c: +a[4] }));
+  };
+  try {
+    return { bars: clean(await get(pair)), meta: { pair } };
+  } catch (e) {
+    const [b, q] = pairParts(pair) || [];
+    if (q !== "XBT" || b === "XBT") throw e;
+    const [x, y] = await Promise.all([get(`${b}USD`), get("XBTUSD")]);
+    const m = new Map(y.map((v) => [v.t, v]));
+    const bars = [];
+    for (const v of x) {
+      const w = m.get(v.t);
+      if (!w) continue;
+      const o = v.o / w.o, c = v.c / w.c;
+      bars.push({ t: v.t, o, c, h: Math.max(o, c, v.h / w.c), l: Math.min(o, c, v.l / w.c) });
+    }
+    if (!bars.length) throw e;
+    return { bars: clean(bars), meta: { pair, synthetic: true } };
+  }
+}
+
 /* ---------------- Handler ---------------- */
 export async function onRequestGet({ request }) {
   const p = new URL(request.url).searchParams;
@@ -121,12 +185,22 @@ export async function onRequestGet({ request }) {
   try {
     if (type === "yahoo") {
       const symbol = p.get("symbol") || "";
+      const alt = p.get("alt") || "";
       const range = p.get("range") || "1y";
       const interval = p.get("interval") || "1d";
-      if (!/^[A-Za-z0-9=^.\-]{1,20}$/.test(symbol) || !/^\w{2,4}$/.test(range) || !/^\w{2,4}$/.test(interval))
+      const okSym = (x) => /^[A-Za-z0-9=^.\-]{1,20}$/.test(x);
+      if (!okSym(symbol) || (alt && !okSym(alt)) || !/^\w{2,4}$/.test(range) || !/^\w{2,4}$/.test(interval))
         return json({ error: "parámetros no válidos" }, 0, 400);
       const intraday = /m$|h$/.test(interval);
-      const d = await yahooChart(symbol, range, interval, intraday ? 120 : 1800);
+      const ttl = intraday ? 120 : 1800;
+      let d;
+      try {
+        d = await yahooChart(symbol, range, interval, ttl);
+      } catch (e) {
+        if (!alt) throw e;
+        d = await yahooChart(alt, range, interval, ttl); // respaldo (oro: XAUUSD=X -> GC=F)
+        d.meta.fallback = true;
+      }
       return json({ ...d, source: "yahoo" }, intraday ? 120 : 900);
     }
     if (type === "fund") {
@@ -147,7 +221,23 @@ export async function onRequestGet({ request }) {
       const n = d.bars.length;
       return json({ bars, meta: { ...d.meta, price: d.bars[n - 1].c, prev: d.bars[n - 2]?.c ?? d.bars[n - 1].c }, source: d.source }, 3600);
     }
-    return json({ error: "type debe ser yahoo o fund" }, 0, 400);
+    if (type === "kticker") {
+      const pairs = (p.get("pairs") || "").split(",").filter(Boolean);
+      if (!pairs.length || pairs.length > 20 || !pairs.every((x) => /^[A-Z0-9]{5,12}$/.test(x)))
+        return json({ error: "parámetros no válidos" }, 0, 400);
+      return json({ quotes: await krakenTicker(pairs) }, 60);
+    }
+    if (type === "kohlc") {
+      const pair = p.get("pair") || "";
+      const interval = +p.get("interval");
+      const span = +p.get("span") || 0;
+      if (!/^[A-Z0-9]{5,12}$/.test(pair) || ![1, 5, 15, 30, 60, 240, 1440, 10080, 21600].includes(interval) || !(span >= 0 && span < 1e9))
+        return json({ error: "parámetros no válidos" }, 0, 400);
+      const since = span ? Math.floor((Date.now() / 1000 - span) / 3600) * 3600 : 0; // redondeo para aprovechar la caché
+      const ttl = interval <= 30 ? 60 : 120;
+      return json(await krakenOhlc(pair, interval, since, ttl), ttl);
+    }
+    return json({ error: "type no válido" }, 0, 400);
   } catch (e) {
     return json({ error: e.message || String(e) }, 0, 502);
   }
