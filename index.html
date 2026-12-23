@@ -69,6 +69,31 @@
     <ul id="catalog"></ul>
   </dialog>
 
+  <dialog id="alertDlg">
+    <form method="dialog" class="dlghead">
+      <strong id="alTitle" class="grow"></strong>
+      <button class="btn ghost" value="close">Cerrar</button>
+    </form>
+    <div class="albody">
+      <p id="alNow" class="muted"></p>
+      <div class="alform">
+        <select id="alKind" aria-label="Tipo de aviso">
+          <option value="above">Precio sube hasta (≥)</option>
+          <option value="below">Precio baja hasta (≤)</option>
+          <option value="up">Sube un % desde ahora</option>
+          <option value="down">Baja un % desde ahora</option>
+        </select>
+        <input id="alVal" type="text" inputmode="decimal" autocomplete="off">
+        <button class="btn" id="alAdd" type="button">Crear aviso</button>
+      </div>
+      <p id="alMsg" class="muted"></p>
+      <ul id="alList"></ul>
+      <p class="muted small">Los avisos se comprueban cada ~2 min <b>mientras la app esté abierta</b> y saltan una sola vez. <span id="alPerm"></span></p>
+    </div>
+  </dialog>
+
+  <div id="toasts" aria-live="assertive"></div>
+
   <script src="vendor/lightweight-charts.standalone.production.js"></script>
   <script src="app.js"></script>
 </body>

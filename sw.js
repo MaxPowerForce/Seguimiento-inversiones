@@ -1,5 +1,5 @@
 // Service Worker básico: la "carcasa" de la app funciona sin conexión; los datos (/api y APIs externas) siempre van a red.
-const V = "cartera-v1";
+const V = "cartera-v2";
 const SHELL = ["./", "index.html", "style.css", "app.js", "manifest.json",
   "vendor/lightweight-charts.standalone.production.js",
   "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png"];
@@ -21,4 +21,10 @@ self.addEventListener("fetch", (e) => {
       return hit || net; // sirve caché al instante y actualiza en segundo plano
     })
   );
+});
+
+// Al tocar una notificación de aviso, abre (o enfoca) la app
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window" }).then((cs) => (cs.length ? cs[0].focus() : self.clients.openWindow("./"))));
 });
