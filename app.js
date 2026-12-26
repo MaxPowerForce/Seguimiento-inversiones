@@ -11,20 +11,13 @@ const LS = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* cuota o modo privado */ } },
 };
 
-function pruneCache() {
-  const items = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (!k.startsWith("c:")) continue;
-    try { const e = JSON.parse(localStorage.getItem(k)); items.push([k, e.t + e.ttl]); } catch { items.push([k, 0]); }
-  }
-  items.sort((a, b) => a[1] - b[1]).slice(0, Math.ceil(items.length / 2)).forEach(([k]) => localStorage.removeItem(k));
-}
+// Las cotizaciones solo se guardan en memoria durante esta sesión.
+const memoryCache = new Map();
 const cache = {
-  get(k) { const e = LS.get("c:" + k); return e && Date.now() - e.t < e.ttl ? e.v : null; },
+  get(k) { const e = memoryCache.get(k); return e && Date.now() - e.t < e.ttl ? e.v : null; },
   set(k, v, ttl) {
-    const s = JSON.stringify({ t: Date.now(), ttl, v });
-    try { localStorage.setItem("c:" + k, s); } catch { pruneCache(); try { localStorage.setItem("c:" + k, s); } catch { /* sin espacio */ } }
+    if (memoryCache.size >= 250) memoryCache.delete(memoryCache.keys().next().value);
+    memoryCache.set(k, { t: Date.now(), ttl, v });
   },
 };
 const inflight = new Map();
@@ -35,7 +28,7 @@ function cached(key, ttl, fn) {
   if (inflight.has(key)) return inflight.get(key);
   const p = fn()
     .then((v) => { cache.set(key, v, ttl); return v; })
-    .catch((e) => { const old = LS.get("c:" + key); if (old) return old.v; throw e; })
+    .catch((e) => { const old = memoryCache.get(key); if (old && old.v && typeof old.v === "object" && !Array.isArray(old.v)) return { ...old.v, _stale: true }; throw e; })
     .finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
@@ -114,6 +107,7 @@ const state = {
   type: LS.get("type", null), // null = automático (área en fondos, velas en el resto)
   quotes: {},
   notes: {},
+  details: {},
   fxLive: null,
 };
 if (!state.wl.length) state.wl = [...DEFAULT_WL];
@@ -143,7 +137,7 @@ function fxSeries(fromTs) {
   });
 }
 function rateAt(series, t, live) {
-  if (!series.length || t >= series[series.length - 1][0]) return live;
+  if (!series.length || t < series[0][0]) throw new Error("Falta el cambio histórico para parte del periodo");
   let lo = 0, hi = series.length - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (series[mid][0] <= t) lo = mid; else hi = mid - 1; }
   return series[lo][1];
@@ -170,17 +164,21 @@ async function fetchBars(a, tf) {
   if (a.src === "kraken") {
     const [iv, span] = c.kk;
     const d = await cached(`kk:${a.pair}:${tf}`, TTL_LIVE, () => jget(`/api/asset?type=kohlc&pair=${a.pair}&interval=${iv}&span=${span}`));
-    state.notes[a.id] = d.meta && d.meta.synthetic ? "Par calculado como cruce (par USD ÷ BTC/USD): Kraken no lo ofrece directo" : "";
+    state.details[a.id] = { source: "Kraken", asOf: d.bars.at(-1)?.t, stale: d._stale,
+      approx: d.meta?.synthetic ? "Cruce calculado; máximos y mínimos aproximados" : "" };
     return d.bars;
   }
   if (a.src === "yahoo") {
     const [range, interval] = c.yh;
     const d = await cached(`yh:${a.sym}:${tf}`, TTL_LIVE, () => jget(`/api/asset?type=yahoo&symbol=${encodeURIComponent(a.sym)}${a.alt ? "&alt=" + encodeURIComponent(a.alt) : ""}&range=${range}&interval=${interval}`));
-    state.notes[a.id] = d.meta && d.meta.fallback ? `Yahoo no tiene ${a.sym}: se muestra ${a.alt} (futuro), puede diferir ~1 % del spot` : "";
+    if (!a.noconv && d.meta?.currency !== a.cur) throw new Error("Divisa del instrumento no confirmada");
+    state.details[a.id] = { source: "Yahoo Finance · " + (d.meta?.symbol || a.sym), asOf: d.bars.at(-1)?.t,
+      stale: d._stale, approx: d.meta?.fallback ? `Se muestra el futuro ${a.alt}, que puede diferir del contado` : "" };
     return d.bars;
   }
   // Fondo: se descarga el histórico completo SOLO del activo seleccionado y se recorta aquí
   const d = await cached(`fund:${a.isin}`, TTL_FUND, () => jget(`/api/asset?type=fund&isin=${a.isin}`));
+  state.details[a.id] = { source: d.meta?.source || d.source, asOf: d.meta?.asOf, stale: d._stale };
   if (c.fundBars) return d.bars.slice(-c.fundBars);
   const cut = c.days === Infinity ? 0 : Date.now() / 1000 - c.days * 86400;
   return d.bars.filter((b) => b.t >= cut);
@@ -195,22 +193,23 @@ async function loadQuotes() {
     const pairs = kk.map((a) => a.pair);
     jobs.push(
       cached("kq:" + pairs.join(), TTL_LIVE, () => jget(`/api/asset?type=kticker&pairs=${pairs.join(",")}`))
-        .then((d) => kk.forEach((a) => { const q = d.quotes[a.pair]; state.quotes[a.id] = q ? { p: q.p, prev: q.open } : state.quotes[a.id] || { err: true }; }))
-        .catch(() => kk.forEach((a) => { state.quotes[a.id] = state.quotes[a.id] || { err: true }; }))
+        .then((d) => kk.forEach((a) => { const q = d.quotes[a.pair]; state.quotes[a.id] = q ? { ...q, prev: q.open, stale: d._stale } : { err: true }; }))
+        .catch(() => kk.forEach((a) => { state.quotes[a.id] = { ...state.quotes[a.id], stale: true, err: !state.quotes[a.id]?.p }; }))
     );
   }
   for (const a of items.filter((x) => x.src === "yahoo")) {
     jobs.push(
       cached(`yq:${a.sym}`, TTL_LIVE, () => jget(`/api/asset?type=yahoo&symbol=${encodeURIComponent(a.sym)}${a.alt ? "&alt=" + encodeURIComponent(a.alt) : ""}&range=5d&interval=1d`))
-        .then((d) => { const b = d.bars; state.quotes[a.id] = { p: d.meta.price ?? b.at(-1).c, prev: b.length > 1 ? b.at(-2).c : b.at(-1).c }; })
-        .catch(() => { state.quotes[a.id] = state.quotes[a.id] || { err: true }; })
+        .then((d) => { if (!a.noconv && d.meta?.currency !== a.cur) throw new Error("Divisa no confirmada"); const b = d.bars; state.quotes[a.id] = { p: d.meta.price ?? b.at(-1).c, prev: b.length > 1 ? b.at(-2).c : b.at(-1).c,
+          source: "Yahoo Finance · " + d.meta.symbol, asOf: d.meta.asOf, stale: d._stale, approx: d.meta.fallback }; })
+        .catch(() => { state.quotes[a.id] = { ...state.quotes[a.id], stale: true, err: !state.quotes[a.id]?.p }; })
     );
   }
   for (const a of items.filter((x) => x.src === "fund")) {
     jobs.push(
       cached(`fq:${a.isin}`, TTL_FUND, () => jget(`/api/asset?type=fund&isin=${a.isin}&last=6`))
-        .then((d) => { state.quotes[a.id] = { p: d.meta.price, prev: d.meta.prev, date: d.bars.at(-1).t }; })
-        .catch((e) => { state.quotes[a.id] = state.quotes[a.id] || { err: true, msg: e.message }; })
+        .then((d) => { state.quotes[a.id] = { p: d.meta.price, prev: d.meta.prev, asOf: d.meta.asOf, source: d.meta.source, stale: d._stale }; })
+        .catch(() => { state.quotes[a.id] = { ...state.quotes[a.id], stale: true, err: !state.quotes[a.id]?.p }; })
     );
   }
   if (items.some((a) => conv(a))) jobs.push(fxLive().then((r) => { state.fxLive = r; }).catch(() => {}));
@@ -232,6 +231,14 @@ const fmtPrice = (p, a) => fmtCur(p, a, a && a.noconv ? null : state.cur);
 const fmtPct = (x) => new Intl.NumberFormat("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: "exceptZero" }).format(x) + "%";
 const cls = (x) => (x > 0 ? "up" : x < 0 ? "down" : "muted");
 const fmtDate = (t) => new Date(t * 1000).toLocaleDateString("es-ES", { timeZone: "UTC" });
+const ageLimit = (a) => a.src === "kraken" ? 600 : 5 * 86400;
+const isOld = (a, q) => !!q?.stale || (!!q?.asOf && Date.now() / 1000 - q.asOf > ageLimit(a)) ||
+  (!q?.asOf && !!q?.observedAt && Date.now() / 1000 - q.observedAt > ageLimit(a));
+const quoteInfo = (a, q) => {
+  if (!q || q.err) return "";
+  const date = q.asOf ? fmtDate(q.asOf) : q.observedAt ? "Consulta " + new Date(q.observedAt * 1000).toLocaleString("es-ES") + " · hora de mercado sin confirmar" : "Fecha sin confirmar";
+  return [q.source || "Fuente sin confirmar", date, isOld(a, q) ? "Dato antiguo" : "", q.approx || q.synthetic ? "Precio aproximado" : ""].filter(Boolean).join(" · ");
+};
 
 /* ============================================================
    Watchlist
@@ -246,17 +253,22 @@ function renderWatch() {
       price = fmtPrice(q.p * f, a);
       const pct = q.prev ? (q.p / q.prev - 1) * 100 : 0;
       chg = `<small class="${cls(pct)}">${fmtPct(pct)}</small>`;
-    } else if (q && q.err) { chg = `<small class="down" title="${q.msg || ""}">sin datos</small>`; }
+    } else if (q && q.err) { chg = `<small class="down">sin datos</small>`; }
     const nAl = alerts.filter((x) => x.asset === id && !x.fired).length;
     return `<li class="row" role="button" tabindex="0" data-id="${id}" ${id === state.sel ? 'aria-current="true"' : ""}>
       <span class="grip" data-grip title="Arrastra para reordenar" aria-label="Arrastrar para reordenar">⋮⋮</span>
-      <div class="nm"><div class="n">${a.name}</div><div class="s">${subtitle(a)}</div></div>
-      <div class="p">${price}${chg}</div>
+      <div class="nm"><div class="n">${a.name}</div><div class="s">${subtitle(a)}</div><div class="s quote-info"></div></div>
+      <div class="p">${conv(a) && !state.fxLive ? "–" : price}${chg}</div>
       <button class="bell ${nAl ? "on" : ""}" data-bell="${id}" aria-label="Avisos de ${a.name}" title="${nAl ? nAl + " aviso(s) activo(s)" : "Crear aviso"}">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="${nAl ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
       </button>
       <button class="x" data-del="${id}" aria-label="Quitar ${a.name}" title="Quitar">×</button></li>`;
   }).join("");
+  $$("#wl .row").forEach((row) => {
+    const a = CAT[row.dataset.id], q = state.quotes[a.id];
+    row.querySelector(".quote-info").textContent = quoteInfo(a, q) +
+      (conv(a) && !state.fxLive ? " · Falta cambio de divisa" : "");
+  });
 }
 
 /* ============================================================
@@ -315,13 +327,18 @@ async function loadChart() {
   const a = CAT[state.sel], tf = state.tf, my = ++token, c = TF[tf];
   $("#aName").textContent = a.name;
   $("#aSub").textContent = subtitle(a);
+  if (series) series.setData([]);
+  lastBars = [];
+  $("#aPrice").textContent = "–";
+  $("#aChg").textContent = "";
+  setLegend(null, a);
   setStatus("Cargando…");
   try {
     let bars = normalize(await fetchBars(a, tf));
     if (!bars.length) throw new Error("Sin datos para este periodo");
     if (conv(a)) {
       const live = await fxLive();
-      const ser = c.intraday ? null : await fxSeries(bars[0].t).catch(() => null);
+      const ser = c.intraday ? null : await fxSeries(bars[0].t);
       bars = convertBars(bars, a, ser, live);
     }
     if (my !== token) return; // llegó otra petición más reciente
@@ -330,7 +347,14 @@ async function loadChart() {
     $("#aPrice").textContent = fmtPrice(last, a);
     $("#aChg").className = cls(last - first);
     $("#aChg").textContent = `${fmtPct((last / first - 1) * 100)} en ${tf}`;
-    setStatus(a.src === "fund" ? `Valor liquidativo a ${fmtDate(bars.at(-1).t)} · los fondos publican un único precio al día` : state.notes[a.id] || "");
+    const detail = state.details[a.id] || {};
+    const info = [detail.source || "Fuente sin confirmar",
+      detail.asOf ? "Última barra: " + fmtDate(detail.asOf) : "Fecha sin confirmar",
+      isOld(a, detail) ? "Dato antiguo o recuperado de caché" : "", detail.approx || "",
+      a.src === "fund" ? "Valor liquidativo diario" : "",
+      a.src === "kraken" && tf === "TODO" ? "Histórico limitado por Kraken" : "",
+      conv(a) && c.intraday ? "Conversión intradía al cambio actual, aproximada" : ""];
+    setStatus(info.filter(Boolean).join(" · "), isOld(a, detail));
   } catch (e) {
     if (my !== token) return;
     setStatus(`No se pudo cargar ${a.name}: ${e.message}`, true);
@@ -466,7 +490,7 @@ function checkAlerts() {
   for (const x of alerts) {
     if (x.fired) continue;
     const a = CAT[x.asset], q = state.quotes[x.asset];
-    if (!a || !q || q.err) continue;
+    if (!a || !q || q.err || isOld(a, q) || q.approx || q.synthetic) continue;
     let hit = false, msg = "";
     if (x.kind === "above" || x.kind === "below") {
       if (conv(a, x.cur) && !state.fxLive) continue; // falta el tipo de cambio

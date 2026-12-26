@@ -2,9 +2,13 @@
   "name": "seguimiento-inversiones",
   "main": "src/worker.js",
   "compatibility_date": "2025-09-01",
+  "keep_vars": true,
   "assets": {
     "directory": "./",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
-  }
+    "run_worker_first": true
+  },
+  "ratelimits": [
+    { "name": "API_LIMITER", "namespace_id": "731204", "simple": { "limit": 120, "period": 60 } }
+  ]
 }
