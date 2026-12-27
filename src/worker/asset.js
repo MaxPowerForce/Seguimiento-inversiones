@@ -1,8 +1,14 @@
-// Cloudflare Pages Function  ->  GET /api/asset
+// Cloudflare Worker  ->  GET /api/asset
 //   ?type=yahoo&symbol=GC%3DF&range=1y&interval=1d
 //   ?type=fund&isin=IE000ZYRH0Q7[&last=10]
 // Misma origen que la web, así que no hay problemas de CORS.
 // Cripto: Kraken (kticker / kohlc). Cadena de fuentes para fondos: Yahoo Finance (búsqueda por ISIN) -> Financial Times (scraping ligero).
+
+import { CATALOG } from "../data/catalog.js";
+
+const symbols = new Set(CATALOG.filter((a) => a.src === "yahoo").flatMap((a) => [a.sym, a.alt]).filter(Boolean));
+const funds = new Set(CATALOG.filter((a) => a.src === "fund").map((a) => a.isin));
+const pairsAllowed = new Set([...CATALOG.filter((a) => a.src === "kraken").map((a) => a.pair), "EURUSD"]);
 
 const UA = {
   "User-Agent":
@@ -21,7 +27,7 @@ const json = (obj, ttl = 60, status = 200) =>
 
 // fetch con caché en el borde de Cloudflare (TTL en segundos)
 async function up(url, ttl) {
-  const r = await fetch(url, { headers: UA, cf: { cacheTtl: ttl, cacheEverything: true } });
+  const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(12000), cf: { cacheTtl: ttl, cacheEverything: true } });
   if (!r.ok) throw new Error(`HTTP ${r.status} desde ${new URL(url).hostname}`);
   return r;
 }
@@ -52,7 +58,8 @@ export async function yahooChart(symbol, range, interval, ttl) {
       if (!bars.length) throw new Error("Yahoo devolvió una serie vacía");
       return {
         bars: clean(bars),
-        meta: { symbol: res.meta.symbol, currency: res.meta.currency, price: res.meta.regularMarketPrice ?? bars.at(-1).c },
+        meta: { symbol: res.meta.symbol, currency: res.meta.currency, price: res.meta.regularMarketPrice ?? bars.at(-1).c,
+          marketTime: res.meta.regularMarketTime ?? bars.at(-1).t },
       };
     } catch (e) {
       lastErr = e;
@@ -61,16 +68,28 @@ export async function yahooChart(symbol, range, interval, ttl) {
   throw lastErr;
 }
 
-async function yahooFund(isin) {
+export function mergeFundHistory(history, recent) {
+  if (!recent.length) return history;
+  const firstRecent = recent[0].t;
+  return clean([...history.filter((bar) => bar.t < firstRecent), ...recent]);
+}
+
+async function yahooFund(isin, recentOnly = false) {
   const s = await (
     await up(`https://query2.finance.yahoo.com/v1/finance/search?q=${isin}&quotesCount=6&newsCount=0&listsCount=0`, 7 * 86400)
   ).json();
   const quotes = s.quotes || [];
   const pick = quotes.find((x) => /MUTUALFUND|ETF/i.test(x.quoteType || "")) || quotes[0];
   if (!pick?.symbol) throw new Error("Yahoo no conoce este ISIN");
-  const d = await yahooChart(pick.symbol, "max", "1d", 6 * 3600);
-  if (d.bars.length < 5) throw new Error("Yahoo devolvió muy pocos datos para el fondo");
-  return { ...d, source: `yahoo:${pick.symbol}` };
+  // Yahoo puede agrupar el histórico de "max" en semanas o meses aunque se pida 1d.
+  const recent = await yahooChart(pick.symbol, "1mo", "1d", 900);
+  let bars = recent.bars;
+  if (!recentOnly) {
+    const history = await yahooChart(pick.symbol, "max", "1d", 6 * 3600).catch(() => null);
+    if (history) bars = mergeFundHistory(history.bars, recent.bars);
+  }
+  if (!bars.length) throw new Error("Yahoo devolvió muy pocos datos para el fondo");
+  return { ...recent, bars, source: `yahoo:${pick.symbol}` };
 }
 
 /* ---------------- Financial Times (respaldo) ---------------- */
@@ -189,10 +208,10 @@ export async function onRequestGet({ request }) {
       const range = p.get("range") || "1y";
       const interval = p.get("interval") || "1d";
       const okSym = (x) => /^[A-Za-z0-9=^.\-]{1,20}$/.test(x);
-      if (!okSym(symbol) || (alt && !okSym(alt)) || !/^\w{2,4}$/.test(range) || !/^\w{2,4}$/.test(interval))
+      if (!okSym(symbol) || !symbols.has(symbol) || (alt && (!okSym(alt) || !symbols.has(alt))) || !["1d", "5d", "1mo", "6mo", "1y", "max"].includes(range) || !["5m", "30m", "1d", "1wk"].includes(interval))
         return json({ error: "parámetros no válidos" }, 0, 400);
       const intraday = /m$|h$/.test(interval);
-      const ttl = intraday ? 120 : 1800;
+      const ttl = intraday || range === "5d" ? 120 : 1800;
       let d;
       try {
         d = await yahooChart(symbol, range, interval, ttl);
@@ -201,14 +220,15 @@ export async function onRequestGet({ request }) {
         d = await yahooChart(alt, range, interval, ttl); // respaldo (oro: XAUUSD=X -> GC=F)
         d.meta.fallback = true;
       }
-      return json({ ...d, source: "yahoo" }, intraday ? 120 : 900);
+      return json({ ...d, source: "yahoo" }, intraday || range === "5d" ? 120 : 900);
     }
     if (type === "fund") {
       const isin = (p.get("isin") || "").toUpperCase();
-      if (!/^[A-Z]{2}[A-Z0-9]{9}\d$/.test(isin)) return json({ error: "ISIN no válido" }, 0, 400);
+      if (!/^[A-Z]{2}[A-Z0-9]{9}\d$/.test(isin) || !funds.has(isin)) return json({ error: "ISIN no válido" }, 0, 400);
+      const last = parseInt(p.get("last") || "0", 10);
       let d;
       try {
-        d = await yahooFund(isin);
+        d = await yahooFund(isin, last > 0);
       } catch (e1) {
         try {
           d = await ftFund(isin);
@@ -216,22 +236,23 @@ export async function onRequestGet({ request }) {
           return json({ error: `No se pudo obtener el VL (${e1.message}; ${e2.message})` }, 0, 502);
         }
       }
-      const last = parseInt(p.get("last") || "0", 10);
       const bars = last > 0 ? d.bars.slice(-last) : d.bars;
       const n = d.bars.length;
-      return json({ bars, meta: { ...d.meta, price: d.bars[n - 1].c, prev: d.bars[n - 2]?.c ?? d.bars[n - 1].c }, source: d.source }, 3600);
+      return json({ bars, meta: { ...d.meta, price: d.bars[n - 1].c, prev: d.bars[n - 2]?.c ?? d.bars[n - 1].c }, source: d.source }, 900);
     }
     if (type === "kticker") {
       const pairs = (p.get("pairs") || "").split(",").filter(Boolean);
-      if (!pairs.length || pairs.length > 20 || !pairs.every((x) => /^[A-Z0-9]{5,12}$/.test(x)))
+      if (!pairs.length || pairs.length > 20 || !pairs.every((x) => pairsAllowed.has(x)))
         return json({ error: "parámetros no válidos" }, 0, 400);
-      return json({ quotes: await krakenTicker(pairs) }, 60);
+      const quotes = await krakenTicker(pairs);
+      if (!Object.keys(quotes).length) return json({ error: "Kraken no devolvió cotizaciones" }, 0, 502);
+      return json({ quotes }, 60);
     }
     if (type === "kohlc") {
       const pair = p.get("pair") || "";
       const interval = +p.get("interval");
       const span = +p.get("span") || 0;
-      if (!/^[A-Z0-9]{5,12}$/.test(pair) || ![1, 5, 15, 30, 60, 240, 1440, 10080, 21600].includes(interval) || !(span >= 0 && span < 1e9))
+      if (!pairsAllowed.has(pair) || ![1, 5, 15, 30, 60, 240, 1440, 10080, 21600].includes(interval) || !(span >= 0 && span < 1e9))
         return json({ error: "parámetros no válidos" }, 0, 400);
       const since = span ? Math.floor((Date.now() / 1000 - span) / 3600) * 3600 : 0; // redondeo para aprovechar la caché
       const ttl = interval <= 30 ? 60 : 120;
